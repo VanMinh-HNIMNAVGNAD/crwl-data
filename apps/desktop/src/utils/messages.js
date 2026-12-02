@@ -326,3 +326,22 @@ export function shortenMiddle(text, max = 48) {
   const tail = Math.min(16, Math.floor(max / 3))
   return `${chars.slice(0, max - tail - 1).join('')}…${chars.slice(-tail).join('')}`
 }
+
+/**
+ * Số ảnh gốc mà backend báo đã bị xoá khỏi máy chủ nguồn và được thay bằng bản xem
+ * trước của trang (xem `missing_original_preview` trong downloader.rs). Album báo
+ * "N tệp gốc đã bị xoá…", tải đơn lẻ báo "…ảnh gốc đã bị xoá…, đây là bản xem trước".
+ */
+export function previewCountOf(message) {
+  const text = String(message || '')
+  const many = /(\d+) tệp gốc đã bị xoá khỏi máy chủ nguồn/.exec(text)
+  if (many) return Number(many[1])
+  return /ảnh gốc đã bị xoá khỏi máy chủ nguồn, đây là bản xem trước/.test(text) ? 1 : 0
+}
+
+/** Câu báo cho người dùng biết đã lưu bản xem trước thay cho ảnh gốc ('' nếu không có). */
+export function previewNote(count) {
+  if (!count) return ''
+  const what = count === 1 ? 'Ảnh gốc' : `${count} ảnh gốc`
+  return `${what} đã bị xoá khỏi máy chủ nguồn — đã lưu bản xem trước (độ phân giải thấp hơn, tên có đuôi "_preview").`
+}

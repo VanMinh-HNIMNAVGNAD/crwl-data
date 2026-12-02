@@ -42,7 +42,7 @@ import {
   newLinksOnly,
   normalizeLink,
 } from '../utils/links'
-import { describeError, errorText, shortenMiddle } from '../utils/messages'
+import { describeError, errorText, previewCountOf, previewNote, shortenMiddle } from '../utils/messages'
 import {
   concurrentFragmentsFor,
   downloadRefererFor,
@@ -1112,9 +1112,16 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
           phase: 'Hoàn tất',
           filePath: res.file_path,
           fileName: res.file_name,
+          message: res.message,
         })
+        const previews = previewCountOf(res.message)
         onShowToast?.(
-          savedToast(res.file_path, { title: img.type === 'video' ? 'Đã tải xong video' : 'Đã lưu ảnh', name: res.file_name })
+          savedToast(res.file_path, {
+            type: previews > 0 ? 'warning' : 'success',
+            title: img.type === 'video' ? 'Đã tải xong video' : previews > 0 ? 'Đã lưu bản xem trước' : 'Đã lưu ảnh',
+            name: res.file_name,
+            message: previewNote(previews) || undefined,
+          })
         )
       }
     } catch (err) {
@@ -1428,12 +1435,16 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
       })
       const total = itemsToDownload.length
       const failed = failedCountOf(res?.message)
+      const previews = previewCountOf(res?.message)
       onShowToast?.(
         savedToast(res?.file_path, {
-          type: failed > 0 ? 'warning' : 'success',
+          type: failed > 0 || previews > 0 ? 'warning' : 'success',
           title: failed > 0 ? `Đã tải ${total - failed}/${total} tệp` : asZip ? 'Đã nén ZIP xong' : `Đã tải xong ${total} tệp`,
           name: res?.file_name,
-          message: failed > 0 ? `${failed} tệp không tải được — liên kết có thể đã hết hạn, hãy phân tích lại.` : undefined,
+          message:
+            failed > 0
+              ? `${failed} tệp không tải được — liên kết có thể đã hết hạn, hãy phân tích lại.`
+              : previewNote(previews) || undefined,
         })
       )
     } catch (err) {

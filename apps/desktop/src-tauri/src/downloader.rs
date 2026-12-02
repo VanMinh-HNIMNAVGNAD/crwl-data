@@ -2214,6 +2214,17 @@ impl DownloaderService {
         );
         let referer_header = Self::get_referer_for_url(url, referer);
 
+        // Ảnh gốc đã bị xoá khỏi máy chủ nguồn thì tải bản xem trước của trang vào đây
+        // (xem `missing_original_preview`). Chỉ giữ chỗ tên tệp, chưa tạo tệp.
+        let preview_path = Self::missing_original_preview(url, 404).map(|_| {
+            Self::resolve_collision_free_path(
+                &dest_folder,
+                &Self::preview_file_name(&target_path),
+                "webp",
+                &mut reserved_paths,
+            )
+        });
+
         let mut cancel_rx_opt = None;
         if let Some(ref tid) = task_id {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -2221,30 +2232,48 @@ impl DownloaderService {
             // thư mục tải về chỉ có nguy cơ xoá nhầm tệp khác của người dùng.
             Self::register_task(tid, None, cancel_tx).await;
             Self::record_file_path(tid, target_path.clone()).await;
+            if let Some(ref p) = preview_path {
+                Self::record_file_path(tid, p.clone()).await;
+            }
             cancel_rx_opt = Some(cancel_rx);
         }
 
         info!("Đang tải tệp trực tiếp qua curl: {url} -> {:?}", target_path);
-        let curl_fut = Self::curl_to_file_with_cookies(url, &referer_header, &target_path, cookie_file);
-        let (ok, content_type) = if let Some(mut cancel_rx) = cancel_rx_opt {
+        // (đường dẫn tệp đã tải, Content-Type, có phải bản xem trước không)
+        let fetch = async {
+            let (ok, content_type, status) =
+                Self::curl_to_file_status(url, &referer_header, &target_path, cookie_file).await;
+            if ok {
+                return Some((target_path.clone(), content_type, false));
+            }
+            let preview = Self::missing_original_preview(url, status)?;
+            let preview_dest = preview_path.as_ref()?;
+            warn!("Tệp gốc đã bị xoá khỏi máy chủ (HTTP {status}) — tải bản xem trước: {preview}");
+            let (ok, content_type, _) =
+                Self::curl_to_file_status(&preview, &referer_header, preview_dest, cookie_file).await;
+            ok.then(|| (preview_dest.clone(), content_type, true))
+        };
+        let fetched = if let Some(mut cancel_rx) = cancel_rx_opt {
             tokio::select! {
                 _ = &mut cancel_rx => {
                     info!("Hủy tải tệp trực tiếp: Xoá {:?}", target_path);
-                    if target_path.exists() {
-                        let _ = std::fs::remove_file(&target_path);
+                    for path in std::iter::once(&target_path).chain(preview_path.as_ref()) {
+                        if path.exists() {
+                            let _ = std::fs::remove_file(path);
+                        }
                     }
                     if let Some(ref tid) = task_id {
                         Self::unregister_task(tid).await;
                     }
                     return Err("Tác vụ tải tệp đã bị người dùng hủy và tệp tạm đã được xoá sạch".to_string());
                 }
-                res = curl_fut => res,
+                res = fetch => res,
             }
         } else {
-            curl_fut.await
+            fetch.await
         };
 
-        if !ok {
+        let Some((downloaded_path, content_type, is_preview)) = fetched else {
             if let Some(ref tid) = task_id {
                 Self::unregister_task(tid).await;
             }
@@ -2252,10 +2281,10 @@ impl DownloaderService {
                 "Tải tệp thất bại — liên kết có thể đã hết hạn hoặc bị chặn. Hãy quét lại rồi thử."
                     .to_string(),
             );
-        }
+        };
 
         // Priority 1: Nếu trước khi tải chưa có đuôi mở rộng, nhưng HTTP response trả về Content-Type cụ thể
-        let final_path = Self::add_extension_from_content_type(target_path, content_type.as_deref());
+        let final_path = Self::add_extension_from_content_type(downloaded_path, content_type.as_deref());
 
         let file_size = final_path.metadata().map(|m| m.len() as i64).ok();
         let path_str = final_path.to_string_lossy().to_string();
@@ -2281,10 +2310,18 @@ impl DownloaderService {
             Self::unregister_task(tid).await;
         }
 
+        let message = if is_preview {
+            format!(
+                "Đã tải {clean_name} — ảnh gốc đã bị xoá khỏi máy chủ nguồn, đây là bản xem trước \
+                 (độ phân giải thấp hơn)."
+            )
+        } else {
+            format!("Đã tải xong {clean_name}")
+        };
         Ok(DownloadResult {
             success: true,
             file_path: Some(path_str),
-            message: format!("Đã tải xong {clean_name}"),
+            message,
             file_name: Some(clean_name),
         })
     }
@@ -2522,6 +2559,11 @@ impl DownloaderService {
                 }
             } else {
                 for (item, dest_file) in planned_items {
+                    // Giữ chỗ trước tên bản xem trước (cần `reserved_paths`, không dùng được trong task)
+                    let preview_plan = Self::missing_original_preview(&item.url, 404).map(|preview| {
+                        let name = Self::preview_file_name(&dest_file);
+                        (preview, Self::resolve_collision_free_path(&target_dir, &name, "webp", &mut reserved_paths))
+                    });
                     let permit_src = Arc::clone(&semaphore);
                     let counter = Arc::clone(&completed);
                     let cookie = cookie_file.clone();
@@ -2534,15 +2576,27 @@ impl DownloaderService {
 
                         let referer_header = Self::get_referer_for_url(&item.url, item.referer.as_deref());
 
-                        let (ok, content_type) =
-                            Self::curl_to_file_with_cookies(&item.url, &referer_header, &dest_file, cookie.as_deref()).await;
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let (ok, content_type, status) =
+                            Self::curl_to_file_status(&item.url, &referer_header, &dest_file, cookie.as_deref()).await;
                         if ok {
-                            Some(Self::add_extension_from_content_type(dest_file, content_type.as_deref()))
-                        } else {
-                            warn!("Không tải được tệp album: {}", item.url);
-                            None
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Some((Self::add_extension_from_content_type(dest_file, content_type.as_deref()), false));
                         }
+                        if let Some((preview, preview_dest)) = preview_plan {
+                            if Self::missing_original_preview(&item.url, status).is_some() {
+                                let (ok, content_type, _) =
+                                    Self::curl_to_file_status(&preview, &referer_header, &preview_dest, cookie.as_deref()).await;
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if ok {
+                                    return Some((Self::add_extension_from_content_type(preview_dest, content_type.as_deref()), true));
+                                }
+                                warn!("Không tải được cả bản xem trước: {preview}");
+                                return None;
+                            }
+                        }
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        warn!("Không tải được tệp album: {}", item.url);
+                        None
                     }));
                 }
 
@@ -2553,8 +2607,11 @@ impl DownloaderService {
                             break;
                         }
                         res = &mut *handle => {
-                            if let Ok(Some(path)) = res {
+                            if let Ok(Some((path, is_preview))) = res {
                                 downloaded_files.push(path);
+                                if is_preview {
+                                    previews += 1;
+                                }
                             }
                             let done = completed.load(std::sync::atomic::Ordering::SeqCst);
                             emit(
@@ -3506,6 +3563,18 @@ impl DownloaderService {
         dest: &Path,
         cookie_file: Option<&Path>,
     ) -> (bool, Option<String>) {
+        let (ok, content_type, _) = Self::curl_to_file_status(url, referer, dest, cookie_file).await;
+        (ok, content_type)
+    }
+
+    /// Như `curl_to_file_with_cookies`, kèm mã HTTP cuối cùng (0 nếu không biết) — để
+    /// phân biệt "tệp không còn trên máy chủ" (404/410) với lỗi mạng tạm thời.
+    pub(crate) async fn curl_to_file_status(
+        url: &str,
+        referer: &str,
+        dest: &Path,
+        cookie_file: Option<&Path>,
+    ) -> (bool, Option<String>, u16) {
         const MAX_REDIRECTS: usize = 5;
         const META_MARKER: &str = "---CURL_META---";
         const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -3517,7 +3586,7 @@ impl DownloaderService {
             if !Self::is_public_http_url(&current).await {
                 warn!("Từ chối URL tải không hợp lệ hoặc trỏ vào mạng nội bộ");
                 let _ = std::fs::remove_file(dest);
-                return (false, None);
+                return (false, None, 0);
             }
 
             let mut cmd = Command::new("curl");
@@ -3559,19 +3628,13 @@ impl DownloaderService {
                 Err(e) => {
                     warn!("Không thể thực thi lệnh curl cho {current}: {e}");
                     let _ = std::fs::remove_file(dest);
-                    return (false, None);
+                    return (false, None, 0);
                 }
             };
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!("curl thất bại khi tải {current} (code {:?}): {}", output.status.code(), stderr.trim());
-                let _ = std::fs::remove_file(dest);
-                return (false, None);
-            }
-
             // Phần sau dấu mốc có vị trí cố định: mã HTTP, Content-Type, URL chuyển hướng.
             // Không lọc dòng trống vì Content-Type của phản hồi 3xx thường rỗng.
+            // curl vẫn in phần này khi `-f` gặp lỗi HTTP (mã thoát 22).
             let stdout_str = String::from_utf8_lossy(&output.stdout);
             let mut http_status = 0u16;
             let mut content_type = String::new();
@@ -3583,12 +3646,19 @@ impl DownloaderService {
                 redirect_url = fields.next().unwrap_or("").trim().to_string();
             }
 
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!("curl thất bại khi tải {current} (code {:?}): {}", output.status.code(), stderr.trim());
+                let _ = std::fs::remove_file(dest);
+                return (false, None, http_status);
+            }
+
             if (300..400).contains(&http_status) && !redirect_url.is_empty() {
                 hops += 1;
                 if hops > MAX_REDIRECTS {
                     warn!("Quá {MAX_REDIRECTS} lần chuyển hướng khi tải {url}");
                     let _ = std::fs::remove_file(dest);
-                    return (false, None);
+                    return (false, None, 0);
                 }
                 current = redirect_url;
                 continue;
@@ -3597,11 +3667,11 @@ impl DownloaderService {
             if let Err(reason) = Self::validate_downloaded_media(dest, http_status, &content_type, &current) {
                 warn!("Tải tệp media không hợp lệ: {reason}");
                 let _ = std::fs::remove_file(dest);
-                return (false, None);
+                return (false, None, http_status);
             }
 
             let opt_ct = if content_type.is_empty() { None } else { Some(content_type) };
-            return (true, opt_ct);
+            return (true, opt_ct, http_status);
         }
     }
 
@@ -4951,6 +5021,29 @@ mod tests {
         });
 
         (format!("http://{}", addr), shutdown_tx)
+    }
+
+    /// Tải đơn lẻ phải biết máy chủ trả 404 (tệp đã bị xoá) — `-f` làm curl thoát với
+    /// mã 22, nhưng mã HTTP vẫn phải được đọc ra để quyết định tải bản xem trước.
+    #[tokio::test]
+    async fn single_download_reports_http_status_even_when_curl_fails() {
+        let (server_url, _shutdown) = run_mock_server().await;
+        let dir = std::env::temp_dir().join(format!("test_status_dl_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("mat.jpg");
+        let (ok, ct, status) = D::curl_to_file_status(&format!("{server_url}/khong-co.jpg"), "", &missing, None).await;
+        assert!(!ok && ct.is_none());
+        assert_eq!(status, 404);
+        assert!(!missing.exists(), "tệp lỗi không được để lại");
+
+        let (ok, ct, status) =
+            D::curl_to_file_status(&format!("{server_url}/valid_image.jpg"), "", &dir.join("ok.jpg"), None).await;
+        assert!(ok);
+        assert_eq!(status, 200);
+        assert_eq!(ct.as_deref(), Some("image/jpeg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Bài viết cần đăng nhập: tệp của nó cũng cần cookie. Trước đây curl không gửi

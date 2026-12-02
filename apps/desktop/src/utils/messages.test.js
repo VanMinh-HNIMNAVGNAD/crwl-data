@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { describeError, fileNameOf, shortenMiddle } from './messages.js'
+import { describeError, fileNameOf, previewCountOf, previewNote, shortenMiddle } from './messages.js'
 
 const looksRaw = (text) => /ERROR:|Traceback|Stderr|--cookies|HTTP Error|\[youtube\]/.test(text)
 
@@ -195,4 +195,21 @@ test('thay đổi nền tảng 10/2026: câu thông báo của engine hiện đ�
     'yt-dlp extract thất bại: ERROR: [TikTok] 6748451240264420610: Your IP address is blocked from accessing this post'
   )
   assert.equal(tiktok.title, 'Nội dung bị chặn theo khu vực')
+})
+
+// Câu phải khớp đúng thông báo của backend (downloader.rs: batch_summary / download_direct_file)
+test('nhận ra ảnh gốc bị xoá khỏi máy chủ và đã thay bằng bản xem trước', () => {
+  const album =
+    'Đã tải thành công 8 tệp vào thư mục album! 2 tệp gốc đã bị xoá khỏi máy chủ nguồn — đã lấy bản xem trước ' +
+    '(độ phân giải thấp hơn, tên tệp có đuôi "_preview").'
+  assert.equal(previewCountOf(album), 2)
+  const single =
+    'Đã tải anh_preview.webp — ảnh gốc đã bị xoá khỏi máy chủ nguồn, đây là bản xem trước (độ phân giải thấp hơn).'
+  assert.equal(previewCountOf(single), 1)
+  assert.equal(previewCountOf('Đã tải thành công 8 tệp vào thư mục album!'), 0)
+  assert.equal(previewCountOf('Đã tải xong anh.jpg'), 0)
+  assert.equal(previewCountOf(undefined), 0)
+  assert.equal(previewNote(0), '')
+  assert.match(previewNote(1), /^Ảnh gốc đã bị xoá/)
+  assert.match(previewNote(2), /^2 ảnh gốc đã bị xoá/)
 })

@@ -24,7 +24,7 @@ import {
 import { DownloadTaskList } from './DownloadProgressCard'
 import { useDownloadTasks, parseSpeed, formatSpeed } from '../hooks/useDownloadTasks'
 import { useStableCallback } from '../hooks/useStableCallback'
-import { describeError, errorText } from '../utils/messages'
+import { describeError, errorText, previewCountOf, previewNote } from '../utils/messages'
 import { concurrentFragmentsFor } from '../utils/media'
 import { containerNote, optionLimits } from '../utils/downloadOptions'
 import { errorToast, openFolderAction, savedToast } from '../utils/toasts'
@@ -523,8 +523,17 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
           phase: 'Hoàn tất',
           filePath: res.file_path,
           fileName: res.file_name,
+          message: res.message,
         })
-        onShowToast?.(savedToast(res.file_path, { title: isImage ? 'Đã lưu ảnh' : 'Đã tải xong video', name: res.file_name }))
+        const previews = previewCountOf(res.message)
+        onShowToast?.(
+          savedToast(res.file_path, {
+            type: previews > 0 ? 'warning' : 'success',
+            title: isImage ? (previews > 0 ? 'Đã lưu bản xem trước' : 'Đã lưu ảnh') : 'Đã tải xong video',
+            name: res.file_name,
+            message: previewNote(previews) || undefined,
+          })
+        )
       }
     } catch (err) {
       reportTaskError(taskId, err, isImage ? 'Tải ảnh thất bại' : 'Tải video thất bại')
@@ -606,6 +615,8 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
     // ghi lại rồi tải tiếp các tệp còn lại, cuối cùng nén/báo những gì đã tải được.
     const failures = []
     let failedCount = 0
+    // Ảnh gốc đã bị xoá khỏi máy chủ nguồn, được thay bằng bản xem trước
+    let previewCount = 0
     let unlisten = null
     try {
       let albumRes = null
@@ -665,15 +676,16 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
         })
         const total = itemsToDownload.length
         const failedImages = failedCountOf(albumRes?.message)
+        const previews = previewCountOf(albumRes?.message)
         onShowToast?.(
           savedToast(albumRes?.file_path, {
-            type: failedImages > 0 ? 'warning' : 'success',
+            type: failedImages > 0 || previews > 0 ? 'warning' : 'success',
             title: failedImages > 0 ? `Đã nén ZIP ${total - failedImages}/${total} tệp` : 'Đã nén ZIP xong',
             name: albumRes?.file_name,
             message:
               failedImages > 0
                 ? `${failedImages} tệp không tải được — liên kết có thể đã hết hạn, hãy quét lại tài khoản.`
-                : undefined,
+                : previewNote(previews) || undefined,
           })
         )
         return
@@ -713,6 +725,7 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
             platform: profileResult?.platform || imageItems[0]?.platform,
           })
           if (albumRes?.file_path) albumFolder = albumRes.file_path
+          previewCount = previewCountOf(albumRes?.message)
           const failedImages = failedCountOf(albumRes?.message)
           if (failedImages > 0) {
             failedCount += failedImages
@@ -924,10 +937,13 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
         })
         onShowToast?.({
           ...savedToast(zipRes?.file_path, {
-            type: failedCount > 0 ? 'warning' : 'success',
+            type: failedCount > 0 || previewCount > 0 ? 'warning' : 'success',
             title: failedCount > 0 ? summary : 'Đã nén ZIP xong',
             name: zipRes?.file_name,
-            message: failedCount > 0 ? `${firstFailure}. Bấm "Chi tiết" để xem từng tệp lỗi.` : undefined,
+            message:
+              failedCount > 0
+                ? `${firstFailure}. Bấm "Chi tiết" để xem từng tệp lỗi.`
+                : previewNote(previewCount) || undefined,
           }),
           detail: failureDetail,
         })
@@ -945,6 +961,7 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
       const total = itemsToDownload.length
       const summary = failedCount > 0 ? `Đã tải ${okCount}/${total} tệp · ${failedCount} tệp lỗi` : `Đã tải xong ${total} tệp`
       const savedPath = albumFolder || lastVideoRes?.file_path || targetDir
+      const note = previewNote(previewCount)
       updateTask(taskId, {
         percent: 100,
         speed: '',
@@ -953,16 +970,19 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
         phase: 'Hoàn tất',
         filePath: savedPath,
         fileName: albumRes?.file_name || lastVideoRes?.file_name,
-        message: summary,
+        message: note ? `${summary} · ${note}` : summary,
         detail: failureDetail,
       })
       onShowToast?.({
         ...savedToast(savedPath, {
-          type: failedCount > 0 ? 'warning' : 'success',
+          type: failedCount > 0 || note ? 'warning' : 'success',
           title: summary,
           // Video tải thẳng vào thư mục tải (không có thư mục album): tên tệp cuối
           // cùng không đại diện cho cả lượt nên không hiện
-          message: failedCount > 0 ? `${firstFailure}. Bấm "Chi tiết" để xem từng tệp lỗi.` : albumFolder ? undefined : '',
+          message:
+            failedCount > 0
+              ? `${firstFailure}. Bấm "Chi tiết" để xem từng tệp lỗi.`
+              : note || (albumFolder ? undefined : ''),
         }),
         detail: failureDetail,
       })
