@@ -923,7 +923,10 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
           return
         }
 
-        const summary = failedCount > 0 ? `Đã nén ZIP · ${failedCount} tệp lỗi` : zipRes?.message
+        const zipNote = previewNote(previewCount)
+        const baseSummary = failedCount > 0 ? `Đã nén ZIP · ${failedCount} tệp lỗi` : zipRes?.message
+        // Bước nén không biết bước tải ảnh đã thay bản xem trước: ghép câu báo vào thẻ
+        const summary = zipNote ? `${baseSummary || ''} ${zipNote}`.trim() : baseSummary
         updateTask(taskId, {
           percent: 100,
           speed: '',
@@ -938,7 +941,7 @@ function AccountDownloader({ onShowToast, dlOptions = {} }) {
         onShowToast?.({
           ...savedToast(zipRes?.file_path, {
             type: failedCount > 0 || previewCount > 0 ? 'warning' : 'success',
-            title: failedCount > 0 ? summary : 'Đã nén ZIP xong',
+            title: failedCount > 0 ? baseSummary : 'Đã nén ZIP xong',
             name: zipRes?.file_name,
             message:
               failedCount > 0

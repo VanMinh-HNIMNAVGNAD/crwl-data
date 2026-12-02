@@ -1180,6 +1180,8 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
   const downloadIntoAlbum = async ({ taskId, albumName, targetDir, fileItems, ytdlpItems, asZip, platform }) => {
     const failures = []
     let failedCount = 0
+    // Ảnh gốc đã bị xoá khỏi máy chủ nguồn, được thay bằng bản xem trước
+    let previewCount = 0
     const totalUnits = fileItems.length + ytdlpItems.length
     const share = asZip ? 90 : 100
     let completed = 0
@@ -1212,6 +1214,7 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
           platform,
         })
         const failedFiles = failedCountOf(fileRes?.message)
+        previewCount = previewCountOf(fileRes?.message)
         if (failedFiles > 0) {
           failedCount += failedFiles
           failures.push({ label: `${failedFiles} tệp`, err: 'Liên kết có thể đã hết hạn hoặc bị chặn.' })
@@ -1293,10 +1296,14 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
           success: true,
           file_path: albumFolder,
           file_name: albumFolder.split(/[\\/]/).pop() || albumName,
-          message:
+          message: [
             failedCount > 0
               ? `Đã tải ${ok} tệp vào thư mục album, ${failedCount} tệp thất bại.`
               : `Đã tải thành công ${ok} tệp vào thư mục album!`,
+            previewNote(previewCount),
+          ]
+            .filter(Boolean)
+            .join(' '),
         },
         failures,
         failedCount,
@@ -1315,7 +1322,7 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
       throw err
     }
     if (res?.success === false) throw new Error(res.message || 'Nén ZIP thất bại')
-    return { res, failures, failedCount }
+    return { res, failures, failedCount, previewCount }
   }
 
   // Tải trực tiếp các tệp ảnh/video của MỘT bài đăng vào thư mục riêng (hoặc nén ZIP)
@@ -1361,9 +1368,10 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
           platform: media?.platform,
         })
         if (!outcome) return
-        const { res, failures, failedCount } = outcome
+        const { res, failures, failedCount, previewCount } = outcome
         const total = itemsToDownload.length
         const failureDetail = failedCount > 0 ? formatFailures(failures) : ''
+        const note = previewNote(previewCount)
         updateTask(taskId, {
           percent: 100,
           speed: '',
@@ -1372,15 +1380,19 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
           phase: 'Hoàn tất',
           filePath: res?.file_path,
           fileName: res?.file_name,
-          message: res?.message,
+          // Lượt ZIP: thông báo của bước nén không biết bước tải ảnh đã thay bản xem trước
+          message: note && !String(res?.message || '').includes(note) ? `${res?.message || ''} ${note}`.trim() : res?.message,
           detail: failureDetail,
         })
         onShowToast?.({
           ...savedToast(res?.file_path, {
-            type: failedCount > 0 ? 'warning' : 'success',
+            type: failedCount > 0 || note ? 'warning' : 'success',
             title: failedCount > 0 ? `Đã tải ${total - failedCount}/${total} tệp` : asZip ? 'Đã nén ZIP xong' : `Đã tải xong ${total} tệp`,
             name: res?.file_name,
-            message: failedCount > 0 ? `${describeError(failures[0].err).title}. Bấm "Chi tiết" để xem từng tệp lỗi.` : undefined,
+            message:
+              failedCount > 0
+                ? `${describeError(failures[0].err).title}. Bấm "Chi tiết" để xem từng tệp lỗi.`
+                : note || undefined,
           }),
           detail: failureDetail,
         })
@@ -1609,9 +1621,11 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
         platform: itemsToDownload[0]?.platform,
       })
       if (!outcome) return
-      const { res, failures, failedCount } = outcome
+      const { res, failures, failedCount, previewCount } = outcome
 
-      const summary = failedCount > 0 ? `Đã nén ZIP · ${failedCount} tệp lỗi` : res?.message
+      const note = previewNote(previewCount)
+      const baseSummary = failedCount > 0 ? `Đã nén ZIP · ${failedCount} tệp lỗi` : res?.message
+      const summary = note ? `${baseSummary || ''} ${note}`.trim() : baseSummary
       const failureDetail = failedCount > 0 ? formatFailures(failures) : ''
       updateTask(taskId, {
         percent: 100,
@@ -1626,13 +1640,13 @@ function LinkDownloader({ onShowToast, dlOptions = {} }) {
       })
       onShowToast?.({
         ...savedToast(res?.file_path, {
-          type: failedCount > 0 ? 'warning' : 'success',
-          title: failedCount > 0 ? summary : 'Đã nén ZIP xong',
+          type: failedCount > 0 || note ? 'warning' : 'success',
+          title: failedCount > 0 ? baseSummary : 'Đã nén ZIP xong',
           name: res?.file_name,
           message:
             failedCount > 0
               ? `${describeError(failures[0].err).title}. Bấm "Chi tiết" để xem từng tệp lỗi.`
-              : undefined,
+              : note || undefined,
         }),
         detail: failureDetail,
       })
