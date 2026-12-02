@@ -61,8 +61,23 @@ class GalleryDlExtractor(BaseExtractor):
 
     # Những extractor đọc được `max-posts` (giới hạn chính xác theo bài đăng).
     _MAX_POSTS_CATEGORIES = frozenset({
-        "instagram", "pixiv", "kemono", "artstation", "pawchive",
+        "instagram", "pixiv", "kemono", "coomer", "artstation", "pawchive",
     })
+
+    # Extractor phát đúng một Message.Directory cho mỗi bài đăng: `post-range` của
+    # gallery-dl cắt chính xác theo bài và dừng gọi API ngay khi đủ. (Bản gallery-dl
+    # cũ không biết tuỳ chọn `-o post-range` thì bỏ qua, không báo lỗi.)
+    _POST_RANGE_CATEGORIES = frozenset({"onlyhaven"})
+
+    # Extractor kiểu kemono: ID bài đăng nằm ở trường `id` (ID tệp bị đổi sang
+    # `file_id`), không có post_id/post_url. Thiếu khoá này thì mỗi TỆP bị coi là
+    # một bài: giới hạn "N bài" thành "N tệp", bài bị cắt ngang và không bung lại được.
+    _ID_IS_POST_CATEGORIES = frozenset({"kemono", "coomer", "onlyhaven"})
+    _CATEGORY_ROOTS = {
+        "kemono": "https://kemono.cr",
+        "coomer": "https://coomer.st",
+        "onlyhaven": "https://cum.st",
+    }
 
     # Với extractor không hỗ trợ `max-posts`, nới rộng --range theo số tệp ước
     # lượng mỗi bài rồi cắt lại đúng số bài ở phía chúng ta.
@@ -286,6 +301,9 @@ class GalleryDlExtractor(BaseExtractor):
                 # cắt ngang carousel.
                 cmd.extend(["-o", f"max-posts={last_post}"])
                 limit_desc = f"max-posts={last_post}"
+            elif category in self._POST_RANGE_CATEGORIES:
+                cmd.extend(["-o", f"post-range=1-{last_post}"])
+                limit_desc = f"post-range=1-{last_post}"
             else:
                 budget = min(
                     self._MAX_RANGE_FILES,
@@ -564,7 +582,9 @@ class GalleryDlExtractor(BaseExtractor):
             "threads.net": "threads", "threads.com": "threads",
             "bsky.app": "bluesky", "tumblr.com": "tumblr",
             "pixiv.net": "pixiv", "artstation.com": "artstation",
-            "kemono.su": "kemono", "kemono.party": "kemono",
+            "kemono.su": "kemono", "kemono.party": "kemono", "kemono.cr": "kemono",
+            "coomer.st": "coomer", "coomer.su": "coomer", "coomer.party": "coomer",
+            "cum.st": "onlyhaven",
             "weibo.com": "weibo", "deviantart.com": "deviantart",
         }
         for domain, category in table.items():
@@ -573,8 +593,44 @@ class GalleryDlExtractor(BaseExtractor):
         return ""
 
     @classmethod
+    def _id_post_parts(cls, meta: Dict[str, Any]) -> Optional[Tuple[str, str, str, str, str]]:
+        """(category, kind, service, user, id) của bài đăng kiểu kemono, hoặc None.
+
+        `kind` là "dm" với tin nhắn (DM) của onlyhaven, còn lại là "post".
+        """
+        if not isinstance(meta, dict):
+            return None
+        category = str(meta.get("category") or "").lower()
+        if category not in cls._ID_IS_POST_CATEGORIES:
+            return None
+        subcategory = str(meta.get("subcategory") or "").lower()
+        if subcategory.startswith("discord"):
+            return None  # kênh Discord của kemono: `id` là tin nhắn, không có trang bài đăng
+        post_id = meta.get("id")
+        service = meta.get("service")
+        user = meta.get("user")
+        if not all(isinstance(v, (str, int)) and str(v).strip() for v in (post_id, service, user)):
+            return None
+        kind = "dm" if subcategory in ("dm", "user-dms") else "post"
+        return category, kind, str(service), str(user), str(post_id)
+
+    @classmethod
+    def _post_id_of(cls, meta: Dict[str, Any]) -> Optional[str]:
+        """ID bài đăng hiển thị trong UI / đặt vào tên tệp."""
+        if not isinstance(meta, dict):
+            return None
+        value = meta.get("post_shortcode") or meta.get("post_id")
+        if not value:
+            parts = cls._id_post_parts(meta)
+            value = parts[4] if parts else None
+        return str(value) if value else None
+
+    @classmethod
     def _post_key(cls, meta: Dict[str, Any], fallback: str) -> str:
         """Khoá nhận diện bài đăng chứa tệp này."""
+        parts = cls._id_post_parts(meta)
+        if parts:
+            return "post:" + ":".join(parts)
         if isinstance(meta, dict):
             for field in cls._POST_KEY_FIELDS:
                 value = meta.get(field)
@@ -595,6 +651,15 @@ class GalleryDlExtractor(BaseExtractor):
         category = str(meta.get("category") or "").lower()
         if shortcode and category == "instagram":
             return f"https://www.instagram.com/p/{shortcode}/"
+
+        parts = cls._id_post_parts(meta)
+        if parts:
+            category, kind, service, user, post_id = parts
+            root = cls._CATEGORY_ROOTS[category]
+            quote = urllib.parse.quote
+            if category == "onlyhaven":
+                return f"{root}/creators/{quote(service)}/{quote(user)}/{kind}/{quote(post_id)}"
+            return f"{root}/{quote(service)}/user/{quote(user)}/post/{quote(post_id)}"
 
         # Bluesky chỉ đưa ra `uri` dạng at:// — dựng lại URL web từ handle tác giả.
         if category == "bluesky":
@@ -973,7 +1038,7 @@ class GalleryDlExtractor(BaseExtractor):
                         quality=quality_str,
                         size=size_str,
                         author=author,
-                        post_id=str(meta.get("post_shortcode") or meta.get("post_id") or "") or None,
+                        post_id=self._post_id_of(meta),
                         post_url=post_url,
                         index_in_post=num_in_post if total_in_post > 1 else None,
                         total_in_post=total_in_post if total_in_post > 1 else None,

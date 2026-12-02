@@ -138,6 +138,37 @@ def run_test_1() -> bool:
     assert g._category_of("https://www.instagram.com/abc/posts/") == "instagram"
     assert g._category_of("https://bsky.app/profile/a/media") == "bluesky"
     assert g._category_of("https://x.com/abc/media") == "twitter"
+    assert g._category_of("https://cum.st/creators/onlyfans/1") == "onlyhaven"
+    assert g._category_of("https://kemono.cr/patreon/user/1") == "kemono"
+    assert g._category_of("https://coomer.st/onlyfans/user/a") == "coomer"
+
+    # 1.8 cum.st / kemono / coomer: ID bài đăng nằm ở `id` (ID tệp là `file_id`).
+    # Trước đây mỗi TỆP bị coi là một bài → "quét 20 bài" chỉ ra 20 tệp, bài bị cắt ngang.
+    def _haven(post_id, total, upto=None, sub="user-posts"):
+        return [
+            _file(
+                f"https://cdn.cum.st/media/{post_id}{i:02d}/original.jpg",
+                category="onlyhaven", subcategory=sub, service="onlyfans",
+                user="215959397", id=post_id, file_id=f"f{post_id}{i}",
+                num=i, count=total, extension="jpg",
+            )
+            for i in range(1, (upto or total) + 1)
+        ]
+    haven = g._group_by_post([*_haven("111", 8), *_haven("222", 10, upto=4)])
+    assert [len(x["entries"]) for x in haven] == [8, 4], "Phải gom theo bài đăng cum.st"
+    assert haven[0]["url"] == "https://cum.st/creators/onlyfans/215959397/post/111"
+    assert g._is_incomplete_post(haven[1]["entries"]) is True, "Bài cum.st bị cắt phải được bung lại"
+    dm = g._group_by_post(_haven("111", 2, sub="user-dms"))
+    assert dm[0]["url"] == "https://cum.st/creators/onlyfans/215959397/dm/111"
+    assert dm[0]["key"] != haven[0]["key"], "DM và bài đăng trùng ID không được gộp"
+    assert g._post_id_of(haven[0]["entries"][0][2]) == "111"
+    assert g._post_url_of({
+        "category": "kemono", "subcategory": "user", "service": "patreon", "user": "9", "id": 5,
+    }) == "https://kemono.cr/patreon/user/9/post/5"
+    assert g._post_url_of({
+        "category": "kemono", "subcategory": "discord", "service": "discord", "user": "9", "id": 5,
+    }) is None, "Tin nhắn Discord của kemono không có trang bài đăng"
+    print("  ✅ [PASS] cum.st / kemono / coomer: gom đúng theo bài đăng, dựng đúng URL bài & DM")
     assert "instagram" in GalleryDlExtractor._MAX_POSTS_CATEGORIES
     assert "bluesky" not in GalleryDlExtractor._MAX_POSTS_CATEGORIES
     print("  ✅ [PASS] Nhận diện nền tảng để chọn max-posts hay --range có headroom")

@@ -2391,6 +2391,8 @@ impl DownloaderService {
         let total = items.len();
         let mut downloaded_files = Vec::new();
         let mut failed = 0;
+        // Số tệp gốc đã bị xoá khỏi máy chủ, được thay bằng bản xem trước của trang
+        let mut previews = 0usize;
 
         if total == 0 {
             if !as_zip {
@@ -2479,16 +2481,41 @@ impl DownloaderService {
                 let on_done = |done: usize| {
                     emit((done as f64 / total as f64) * share, "downloading", format!("Đã tải {done}/{total} tệp"), None);
                 };
+                let mut fallbacks: Vec<BatchFileItem> = Vec::new();
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         is_cancelled = true;
                     }
                     outcomes = Self::curl_batch_to_files(&batch, cookie_file.as_deref(), on_done) => {
-                        for ((ok, content_type), file) in outcomes.into_iter().zip(batch) {
+                        for ((ok, content_type, status), file) in outcomes.into_iter().zip(batch) {
                             if ok {
                                 downloaded_files.push(Self::add_extension_from_content_type(file.dest, content_type.as_deref()));
+                            } else if let Some(preview) = Self::missing_original_preview(&file.url, status) {
+                                let name = Self::preview_file_name(&file.dest);
+                                let dest = Self::resolve_collision_free_path(&target_dir, &name, "webp", &mut reserved_paths);
+                                fallbacks.push(BatchFileItem { url: preview, referer: file.referer, dest });
                             } else {
                                 warn!("Không tải được tệp album: {}", file.url);
+                            }
+                        }
+                    }
+                }
+                if !is_cancelled && !fallbacks.is_empty() {
+                    let n = fallbacks.len();
+                    warn!("{n} tệp gốc đã bị xoá khỏi máy chủ (HTTP 404) — tải bản xem trước thay thế");
+                    emit(share, "downloading", format!("Lấy bản xem trước cho {n} tệp gốc không còn trên máy chủ..."), None);
+                    tokio::select! {
+                        _ = &mut cancel_rx => {
+                            is_cancelled = true;
+                        }
+                        outcomes = Self::curl_batch_to_files(&fallbacks, cookie_file.as_deref(), |_| {}) => {
+                            for ((ok, content_type, _), file) in outcomes.into_iter().zip(fallbacks) {
+                                if ok {
+                                    downloaded_files.push(Self::add_extension_from_content_type(file.dest, content_type.as_deref()));
+                                    previews += 1;
+                                } else {
+                                    warn!("Không tải được cả bản xem trước: {}", file.url);
+                                }
                             }
                         }
                     }
@@ -2682,7 +2709,7 @@ impl DownloaderService {
                         success: true,
                         file_path: Some(zip_str),
                         file_name: Some(zip_filename),
-                        message: Self::batch_summary(downloaded_files.len(), failed, "vào tệp ZIP"),
+                        message: Self::batch_summary(downloaded_files.len(), failed, previews, "vào tệp ZIP"),
                     });
                 }
                 Err(err) => {
@@ -2758,16 +2785,54 @@ impl DownloaderService {
             success: true,
             file_path: Some(dir_str),
             file_name: Some(clean_title),
-            message: Self::batch_summary(downloaded_files.len(), failed, "vào thư mục album"),
+            message: Self::batch_summary(downloaded_files.len(), failed, previews, "vào thư mục album"),
         })
     }
 
-    fn batch_summary(ok: usize, failed: usize, where_to: &str) -> String {
-        if failed > 0 {
+    fn batch_summary(ok: usize, failed: usize, previews: usize, where_to: &str) -> String {
+        let mut msg = if failed > 0 {
             format!("Đã tải {ok} tệp {where_to}, {failed} tệp thất bại.")
         } else {
             format!("Đã tải thành công {ok} tệp {where_to}!")
+        };
+        if previews > 0 {
+            msg.push_str(&format!(
+                " {previews} tệp gốc đã bị xoá khỏi máy chủ nguồn — đã lấy bản xem trước \
+                 (độ phân giải thấp hơn, tên tệp có đuôi \"_preview\")."
+            ));
         }
+        msg
+    }
+
+    /// Ảnh gốc đã bị xoá khỏi máy chủ (404/410) nhưng trang vẫn giữ bản xem trước: trả
+    /// về URL bản xem trước để không mất trắng tệp đó.
+    ///
+    /// cum.st (OnlyHaven) lưu ảnh gốc ở `cdn.cum.st/media/<sha256>/original.<đuôi>` và bản
+    /// xem trước (~800px, chính là ảnh trang hiển thị) ở `img.cum.st/thumbnail/<sha256>/
+    /// preview.webp`. Một số ảnh gốc trả 404 trên MỌI máy chủ edge của họ (kiểm chứng
+    /// 12/2026) — trình duyệt cũng không mở được, chỉ còn bản xem trước.
+    /// Chỉ áp dụng cho ẢNH: bản xem trước của video/GIF là ảnh tĩnh, không thay thế được.
+    pub(crate) fn missing_original_preview(url: &str, http_status: u16) -> Option<String> {
+        static CUMST_ORIGINAL: OnceLock<Regex> = OnceLock::new();
+        if !matches!(http_status, 404 | 410) {
+            return None;
+        }
+        let re = CUMST_ORIGINAL.get_or_init(|| {
+            Regex::new(r"(?i)^https://(?:cdn|e\d+)\.cum\.st/media/([0-9a-f]{64})/original\.(?:jpe?g|png|webp)(?:[?#].*)?$")
+                .expect("regex hợp lệ")
+        });
+        let sha = re.captures(url)?.get(1)?.as_str().to_ascii_lowercase();
+        Some(format!("https://img.cum.st/thumbnail/{sha}/preview.webp"))
+    }
+
+    /// `anh.jpg` → `anh_preview.webp` (cùng thư mục)
+    fn preview_file_name(dest: &Path) -> String {
+        let stem = dest
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "media".to_string());
+        format!("{stem}_preview.webp")
     }
 
     /// Loại bỏ ký tự không hợp lệ trong tên tệp trên Linux và ngăn chặn path traversal
@@ -3625,12 +3690,13 @@ impl DownloaderService {
         items: &[BatchFileItem],
         cookie_file: Option<&Path>,
         mut on_done: F,
-    ) -> Vec<(bool, Option<String>)>
+    ) -> Vec<(bool, Option<String>, u16)>
     where
         F: FnMut(usize) + Send,
     {
         const MAX_REDIRECTS: usize = 5;
-        let mut results: Vec<Option<(bool, Option<String>)>> = vec![None; items.len()];
+        // (thành công, Content-Type, mã HTTP cuối cùng — 0 nếu không biết)
+        let mut results: Vec<Option<(bool, Option<String>, u16)>> = vec![None; items.len()];
         let mut done = 0usize;
         let mut public_origins: HashMap<String, bool> = HashMap::new();
         // (chỉ số mục, URL hiện tại) — URL đổi sau mỗi lần chuyển hướng
@@ -3657,7 +3723,7 @@ impl DownloaderService {
                 } else {
                     warn!("Từ chối URL tải không hợp lệ hoặc trỏ vào mạng nội bộ");
                     let _ = std::fs::remove_file(&items[idx].dest);
-                    results[idx] = Some((false, None));
+                    results[idx] = Some((false, None, 0));
                     done += 1;
                     on_done(done);
                 }
@@ -3682,23 +3748,23 @@ impl DownloaderService {
                         match Self::validate_downloaded_media(dest, http_status, &content_type, current) {
                             Ok(()) => {
                                 let ct = if content_type.is_empty() { None } else { Some(content_type) };
-                                results[idx] = Some((true, ct));
+                                results[idx] = Some((true, ct, http_status));
                             }
                             Err(reason) => {
                                 warn!("Tải tệp media không hợp lệ: {reason}");
                                 let _ = std::fs::remove_file(dest);
-                                results[idx] = Some((false, None));
+                                results[idx] = Some((false, None, http_status));
                             }
                         }
                     }
                     BatchOutcome::Finished { exit_code, http_status, .. } => {
                         warn!("curl thất bại khi tải {current} (mã {exit_code}, HTTP {http_status})");
                         let _ = std::fs::remove_file(dest);
-                        results[idx] = Some((false, None));
+                        results[idx] = Some((false, None, http_status));
                     }
                     BatchOutcome::Missing => {
                         let _ = std::fs::remove_file(dest);
-                        results[idx] = Some((false, None));
+                        results[idx] = Some((false, None, 0));
                     }
                 }
                 done += 1;
@@ -3711,11 +3777,11 @@ impl DownloaderService {
         for (idx, _) in pending {
             warn!("Quá {MAX_REDIRECTS} lần chuyển hướng khi tải {}", items[idx].url);
             let _ = std::fs::remove_file(&items[idx].dest);
-            results[idx] = Some((false, None));
+            results[idx] = Some((false, None, 0));
             done += 1;
             on_done(done);
         }
-        results.into_iter().map(|r| r.unwrap_or((false, None))).collect()
+        results.into_iter().map(|r| r.unwrap_or((false, None, 0))).collect()
     }
 
     /// Chạy một tiến trình curl cho mọi mục `runnable` (chỉ số trong `items`, URL hiện tại),
@@ -4962,7 +5028,7 @@ mod tests {
         let results = D::curl_batch_to_files(&items, Some(&cookies), |done| seen.push(done)).await;
 
         assert_eq!(results.len(), cases.len());
-        for ((path, name, expect_ok), (ok, _)) in cases.iter().zip(&results) {
+        for ((path, name, expect_ok), (ok, _, _)) in cases.iter().zip(&results) {
             assert_eq!(ok, expect_ok, "{path}");
             assert_eq!(dir.join(name).is_file(), *expect_ok, "{path}: tệp hỏng không được để lại");
         }
@@ -4994,7 +5060,7 @@ mod tests {
         let results = D::curl_batch_to_files(&items, None, |_| reported_at.push(started.elapsed())).await;
         let total = started.elapsed();
 
-        assert!(results.iter().all(|(ok, _)| *ok));
+        assert!(results.iter().all(|(ok, _, _)| *ok));
         assert_eq!(reported_at.len(), 2);
         assert!(
             total.saturating_sub(reported_at[0]) >= std::time::Duration::from_millis(800),
@@ -5004,6 +5070,37 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cum.st xoá ảnh gốc nhưng giữ bản xem trước: chỉ thay khi máy chủ báo 404/410
+    /// cho đúng ảnh gốc của cum.st, không bao giờ cho video hay lỗi mạng.
+    #[test]
+    fn missing_cumst_original_falls_back_to_preview_only_on_404() {
+        let sha = "cc3ec151758d7bbb2b12def05df1f557f3f0d66746a2c087edf29b8aa367c5ec";
+        let original = format!("https://cdn.cum.st/media/{sha}/original.jpg");
+        let preview = format!("https://img.cum.st/thumbnail/{sha}/preview.webp");
+        assert_eq!(D::missing_original_preview(&original, 404), Some(preview.clone()));
+        assert_eq!(D::missing_original_preview(&original, 410), Some(preview.clone()));
+        assert_eq!(
+            D::missing_original_preview(&format!("https://cdn.cum.st/media/{sha}/original.PNG?x=1"), 404),
+            Some(preview)
+        );
+        // Lỗi tạm thời / mạng: không âm thầm hạ chất lượng
+        assert_eq!(D::missing_original_preview(&original, 0), None);
+        assert_eq!(D::missing_original_preview(&original, 503), None);
+        // Video / GIF: bản xem trước là ảnh tĩnh
+        assert_eq!(D::missing_original_preview(&format!("https://cdn.cum.st/media/{sha}/original.mp4"), 404), None);
+        assert_eq!(D::missing_original_preview(&format!("https://cdn.cum.st/media/{sha}/original.gif"), 404), None);
+        // Trang khác, hoặc host giả mạo đuôi
+        assert_eq!(D::missing_original_preview(&format!("https://cdn.example.com/media/{sha}/original.jpg"), 404), None);
+        assert_eq!(D::missing_original_preview(&format!("https://cdn.cum.st.evil.com/media/{sha}/original.jpg"), 404), None);
+
+        assert_eq!(D::preview_file_name(&PathBuf::from("/tmp/a/2268x4032_abc.jpg")), "2268x4032_abc_preview.webp");
+        assert_eq!(D::preview_file_name(&PathBuf::from("/tmp/a/khong-duoi")), "khong-duoi_preview.webp");
+
+        assert_eq!(D::batch_summary(8, 0, 0, "vào thư mục album"), "Đã tải thành công 8 tệp vào thư mục album!");
+        let msg = D::batch_summary(8, 0, 2, "vào thư mục album");
+        assert!(msg.starts_with("Đã tải thành công 8 tệp") && msg.contains("2 tệp gốc đã bị xoá"), "{msg}");
     }
 
     #[test]
